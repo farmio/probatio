@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from probatio.validators.combinators import Any as AnyValidator
     from probatio.validators.comparison import In, Length, Range
     from probatio.validators.strings import Match
+    from probatio.validators.structural import Maybe
 
     _ValidatorTypes = tuple[
         type[Coerce[Any]],
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
         type[All[Any]],
         type[Length],
         type[Match],
+        type[Maybe[Any]],
     ]
 
 # A missing key, distinct from any real value (a key whose value is ``None`` is
@@ -320,7 +322,7 @@ def _inline_all(schema: Any, namespace: dict[str, Any], tag: str) -> list[str] |
     dominant hot-path composition). ``Range`` and ``In`` leave ``_v`` unchanged,
     so the knowledge survives them; any other branch conservatively resets it.
     """
-    coerce_cls, range_cls, in_cls, _, _, _, _ = _validator_types()
+    coerce_cls, range_cls, in_cls, *_ = _validator_types()
     chained: list[str] = []
     numeric = False
     for position, sub in enumerate(schema.validators):
@@ -394,7 +396,10 @@ _VALIDATOR_TYPES: _ValidatorTypes | None = None
 
 
 def _validator_types() -> _ValidatorTypes:
-    """Return ``(Coerce, Range, In, AnyValidator, All, Length, Match)``, imported once."""
+    """Return the validator classes with an inline emitter, imported once.
+
+    In order: ``(Coerce, Range, In, AnyValidator, All, Length, Match, Maybe)``.
+    """
     global _VALIDATOR_TYPES  # noqa: PLW0603 - a write-once import cache
     if _VALIDATOR_TYPES is None:
         from probatio.validators.coerce import Coerce  # noqa: PLC0415
@@ -402,18 +407,77 @@ def _validator_types() -> _ValidatorTypes:
         from probatio.validators.combinators import Any as AnyValidator  # noqa: PLC0415
         from probatio.validators.comparison import In, Length, Range  # noqa: PLC0415
         from probatio.validators.strings import Match  # noqa: PLC0415
+        from probatio.validators.structural import Maybe  # noqa: PLC0415
 
-        _VALIDATOR_TYPES = (Coerce, Range, In, AnyValidator, All, Length, Match)
+        _VALIDATOR_TYPES = (
+            Coerce,
+            Range,
+            In,
+            AnyValidator,
+            All,
+            Length,
+            Match,
+            Maybe,
+        )
     return _VALIDATOR_TYPES
+
+
+def _inline_twin(schema: Any, namespace: dict[str, Any], tag: str) -> list[str] | None:
+    """Inline a call to a nested schema's generated twin, or ``None``.
+
+    A schema that can be generated on the side says so with ``__probatio_twin__``
+    (a nested TypedDict schema does): it returns one function that validates the
+    value, bailing to the schema's own interpreted engine. Calling the twin here,
+    instead of the schema, keeps generated code calling generated code all the way
+    down while the schema itself stays interpreted. That split is what bounds a
+    failure: this function's own bail-out reruns the interpreted engine, which
+    calls the nested *schema*, so the rerun never re-enters generated code. It is
+    the same arrangement ``_maybe_compile_nested`` gives a nested mapping literal.
+    The protocol is read from the type, so an object that answers any attribute
+    lookup (a mock) is not mistaken for one.
+    """
+    make_twin = getattr(type(schema), "__probatio_twin__", None)
+    twin = None if make_twin is None else make_twin(schema)
+    if twin is None:
+        return None
+    namespace[f"_g{tag}"] = twin
+    # A top-level sequence namespace does not bind ``_Invalid`` on its own.
+    namespace["_Invalid"] = Invalid
+    return [
+        "        try:",
+        f"            _v = _g{tag}(_v)",
+        "        except _Invalid:",
+        "            raise _Bail",
+    ]
+
+
+def _inline_maybe(schema: Any, namespace: dict[str, Any], tag: str) -> list[str] | None:
+    """Inline ``Maybe(X)`` where ``X`` has a generated twin; ``None`` passes through.
+
+    This is the shape an optional nested TypedDict field (``Inner | None``) builds.
+    A failure inside bails, so the interpreted ``Maybe`` reports it, its ``msg``
+    included. Any other ``Maybe`` stays a call to the validator.
+    """
+    inner = _inline_twin(schema.validator, namespace, tag)
+    if inner is None:
+        return None
+    return ["        if _v is not None:", *["    " + line for line in inner]]
 
 
 def _inline_validator(  # noqa: PLR0911 - a flat one-per-validator type dispatch
     schema: Any, namespace: dict[str, Any], tag: str
 ) -> list[str] | None:
     """Dispatch a non-type value schema to its inline emitter, or ``None``."""
-    coerce_cls, range_cls, in_cls, any_cls, all_cls, length_cls, match_cls = (
-        _validator_types()
-    )
+    (
+        coerce_cls,
+        range_cls,
+        in_cls,
+        any_cls,
+        all_cls,
+        length_cls,
+        match_cls,
+        maybe_cls,
+    ) = _validator_types()
 
     if isinstance(schema, coerce_cls):
         return _inline_coerce(schema.type)
@@ -429,6 +493,10 @@ def _inline_validator(  # noqa: PLR0911 - a flat one-per-validator type dispatch
         return _inline_length(schema, tag)
     if isinstance(schema, match_cls):
         return _inline_match(schema, namespace, tag)
+    # An exact ``Maybe``: a subclass may override ``__call__``, and inlining the
+    # wrapped schema would skip that override.
+    if type(schema) is maybe_cls:
+        return _inline_maybe(schema, namespace, tag)
     return None
 
 
@@ -477,6 +545,9 @@ def _inline_value(schema: Any, namespace: dict[str, Any], tag: str) -> list[str]
         return _inline_type(schema, namespace, tag)
     if isinstance(schema, list):
         return _inline_sequence(schema, namespace, tag)
+    twin = _inline_twin(schema, namespace, tag)
+    if twin is not None:
+        return twin
     return _inline_validator(schema, namespace, tag)
 
 
